@@ -33,7 +33,7 @@ jobs:
         run: |
           cp lv_conf.h ~/Arduino/libraries/lv_conf.h
           arduino-cli compile \
-            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=default_16MB,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
             --build-path ./build \
             ./os154_merged
 
