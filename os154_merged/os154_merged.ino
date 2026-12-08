@@ -1,9 +1,6 @@
 /* os154_merged.ino — ESP32-S3-Touch-LCD-1.54 (SKU 33869) 完整固件
- * 单文件合并版，便于 GitHub Actions 云编译 + 手机烧录
- * 功能：状态栏/主页/设置(亮度+WiFi+BLE+持久化)/关于页/
- *      电源键三态(短按熄屏/长按超级省电/A+B方案)/
- *      音量键全局接管/页面切换动画/SD卡TTF字体/
- *      MP3+FLAC播放/ID3+FLAC元数据/封面/LRC滚动歌词
+ * v0.3.1: M1骨架 + M2音乐引擎 + M3元数据/封面/歌词
+ * 适配: esp32 core 3.2.0 + lvgl 9.3.0 + GFX 1.6.0 + ESP32-audioI2S(master)
  */
 
 #include <Arduino.h>
@@ -25,24 +22,18 @@
 // 前向声明
 // ============================================================
 enum PageId : int { PAGE_HOME=0, PAGE_SETTINGS, PAGE_ABOUT, PAGE_MUSIC_LIST, PAGE_MUSIC_PLAYER };
-void page_open(PageId id);
+void page_open(int id);
 void page_pop();
 bool power_ui_active();
+void statusbar_refresh();
+void power_enter_deep_sleep();
 void audio_apply_volume();
 void audio_cmd_stop();
 void audio_cmd_toggle();
 void audio_cmd_next();
 void audio_cmd_prev();
+void audio_cycle_mode();
 int  audio_volume();
-int  audio_cur_ms();
-int  audio_len_ms();
-int  audio_index();
-int  audio_playlist_size();
-const char *audio_title();
-const char *audio_artist();
-bool audio_has_track();
-void sd_lock();
-void sd_unlock();
 
 extern lv_display_t *g_disp;
 extern bool g_ui_ready;
@@ -72,9 +63,9 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define TP_FLIP_Y   0
 #define TP_DEBUG    0
 
-#define KEY_BOOT  0     // 音量-
-#define KEY_PLUS  4     // 音量+
-#define KEY_PWR   5     // 电源键
+#define KEY_BOOT  0
+#define KEY_PLUS  4
+#define KEY_PWR   5
 #define KEY_LONG_MS 1500
 
 #define PIN_BAT_EN  2
@@ -97,7 +88,7 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define SD_D3  14
 
 #define FONT_PATH "/fonts/osfont.ttf"
-#define FW_VERSION "v0.3.0-ALL"
+#define FW_VERSION "v0.3.1"
 
 #define C_BG     0x10141A
 #define C_CARD   0x1D2430
@@ -107,7 +98,7 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define C_WARN   0xFFB74D
 
 // ============================================================
-// sys_store (NVS)
+// NVS 存储
 // ============================================================
 static Preferences prefs;
 void store_init()          { prefs.begin("os154", false); }
@@ -118,7 +109,7 @@ void    store_set_bool(const char *k, bool v)    { prefs.putBool(k, v); }
 void    store_factory()                          { prefs.clear(); }
 
 // ============================================================
-// hal_power
+// 电源 HAL
 // ============================================================
 void power_hal_init() {
   pinMode(PIN_BAT_EN, OUTPUT);
@@ -151,7 +142,7 @@ int bat_percent() {
 bool bat_charging() { return digitalRead(PIN_CHG) == LOW; }
 
 // ============================================================
-// hal_keys
+// 按键
 // ============================================================
 enum KeyEvent : uint8_t {
   KEY_EV_NONE = 0,
@@ -186,7 +177,7 @@ bool keys_pop(KeyEvent &ev) {
 }
 
 // ============================================================
-// hal_display
+// 显示
 // ============================================================
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *gfx = new Arduino_GC9107(bus, LCD_RST, 0, true);
@@ -224,10 +215,9 @@ void backlight_set(int pct) {
   s_bl = pct;
 }
 int  backlight_get() { return s_bl; }
-void lvgl_task() { lv_timer_handler(); }
 
 // ============================================================
-// hal_touch
+// 触摸 CST816
 // ============================================================
 static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
   uint8_t r[6];
@@ -266,31 +256,28 @@ void touch_init() {
   lv_indev_t *indev = lv_indev_create(LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touch_cb);
   lv_indev_set_display(indev, g_disp);
-  uint8_t id = 0;
   Wire.beginTransmission(TP_ADDR); Wire.write(0x00);
   if (Wire.endTransmission() == 0 && Wire.requestFrom((int)TP_ADDR, (int)1) == 1) {
-    id = Wire.read();
-    Serial.printf("CST816 ok, chipID=0x%02X\n", id);
+    Serial.printf("CST816 ok, chipID=0x%02X\n", Wire.read());
   } else Serial.println("CST816 NOT FOUND!");
 }
 
 // ============================================================
-// font_mgr (SD卡TTF -> PSRAM -> 3档字号)
+// 字体 (SD卡TTF -> PSRAM -> 3档字号)
 // ============================================================
 lv_font_t *g_f16 = NULL, *g_f20 = NULL, *g_f28 = NULL;
 bool g_font_ok = false;
 static uint8_t *s_font_buf = NULL;
 
 void font_mgr_init() {
-#if LV_USE_TINY_TTF
   SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3);
-  if (!SD_MMC.begin("/sdcard", true)) { Serial.println("SD mount FAILED"); return; }
+  if (!SD_MMC.begin()) { Serial.println("SD mount FAILED"); return; }
   File f = SD_MMC.open(FONT_PATH);
-  if (!f) { Serial.println("字体缺失 " FONT_PATH); return; }
+  if (!f) { Serial.println("font missing " FONT_PATH); return; }
   size_t sz = f.size();
-  Serial.printf("loading font %s (%u KB)\n", FONT_PATH, sz / 1024);
+  Serial.printf("loading font %u KB\n", (unsigned)(sz / 1024));
   s_font_buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
-  if (!s_font_buf) { Serial.println("font PSRAM alloc failed"); f.close(); return; }
+  if (!s_font_buf) { f.close(); return; }
   f.read(s_font_buf, sz);
   f.close();
   g_f16 = lv_tiny_ttf_create_data(s_font_buf, sz, 16);
@@ -298,14 +285,12 @@ void font_mgr_init() {
   g_f28 = lv_tiny_ttf_create_data(s_font_buf, sz, 28);
   g_font_ok = (g_f16 && g_f20 && g_f28);
   Serial.println(g_font_ok ? "font OK" : "tiny_ttf FAILED");
-#else
-  Serial.println("LV_USE_TINY_TTF not enabled!");
-#endif
 }
 
 // ============================================================
-// ui_common (Toast / 音量提示 / 确认框)
+// UI 公共 (Toast / 音量提示 / 确认框)
 // ============================================================
+void dialog_close();
 static lv_obj_t *s_toast = NULL;
 static lv_timer_t *s_toast_t = NULL;
 static void toast_kill(lv_timer_t *t) {
@@ -344,6 +329,7 @@ void toast_volume(int vol) {
   lv_obj_set_size(s_vdlg, 130, 90);
   lv_obj_align(s_vdlg, LV_ALIGN_CENTER, 0, 0);
   lv_obj_set_style_bg_color(s_vdlg, lv_color_hex(0x2A323E), 0);
+  lv_obj_set_style_bg_opa(s_vdlg, LV_OPA_80, 0);
   lv_obj_set_style_radius(s_vdlg, 16, 0);
   lv_obj_set_style_border_width(s_vdlg, 0, 0);
   lv_obj_clear_flag(s_vdlg, LV_OBJ_FLAG_SCROLLABLE);
@@ -423,7 +409,7 @@ void confirm_dialog(const char *title, const char *msg, void (*on_ok)()) {
 }
 
 // ============================================================
-// meta_tags (ID3/FLAC 元数据+封面)
+// 元数据 (ID3/FLAC)
 // ============================================================
 struct TrackDetail {
   char title[96];
@@ -625,7 +611,7 @@ bool meta_extract(const char *path, TrackDetail &out) {
 }
 
 // ============================================================
-// lrc
+// LRC 歌词
 // ============================================================
 struct LrcLine { uint32_t ms; char text[120]; };
 static std::vector<LrcLine> s_lines;
@@ -689,7 +675,7 @@ int lrc_index_for(uint32_t ms) {
 }
 
 // ============================================================
-// jpg_decode
+// JPG 解码 -> LVGL 图片
 // ============================================================
 static uint16_t *s_pix = NULL;
 static int s_ox, s_oy;
@@ -741,7 +727,7 @@ lv_image_dsc_t *jpg_to_lv_image(const uint8_t *jpg, size_t len) {
 }
 
 // ============================================================
-// audio_engine
+// 音频引擎 (Core 1) + ES8311
 // ============================================================
 static Audio s_audio;
 static SemaphoreHandle_t s_sdMux = NULL;
@@ -750,7 +736,7 @@ typedef bool (*TrackProvider)(int idx, char *out, size_t maxLen);
 static TrackProvider s_prov = NULL;
 static volatile int s_plsize = 0;
 static volatile int s_idx = -1;
-static volatile uint8_t s_mode = 0;   // 0=SEQ 1=ONE
+static volatile uint8_t s_mode = 0;   // 0=列表循环 1=单曲
 enum Cmd : uint8_t { C_NONE, C_PLAY, C_TOGGLE, C_NEXT, C_PREV, C_STOP };
 static volatile Cmd s_cmd = C_NONE;
 static volatile int s_cmd_arg = 0;
@@ -780,7 +766,6 @@ uint8_t audio_mode_raw() { return s_mode; }
 const uint8_t *audio_cover(size_t &len, uint32_t &gen) { len = s_cover_len; gen = s_cover_gen; return s_cover; }
 uint32_t audio_meta_ver() { return s_meta_ver; }
 
-// ES8311 寄存器级驱动
 static bool es8311_write(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(0x18);
   Wire.write(reg);
@@ -878,8 +863,8 @@ static void audio_task(void *) {
         if (s_mode == 1) do_play(s_idx);
         else do_play(s_idx + 1);
       } else {
-        s_cur_ms = s_audio.getAudioCurrentTime();
-        s_len_ms = s_audio.getAudioFileLength();
+        s_cur_ms = s_audio.getAudioCurrentTime() * 1000;
+        s_len_ms = s_audio.getAudioFileDuration() * 1000;
       }
     }
     vTaskDelay(2);
@@ -904,7 +889,7 @@ void audio_cmd_prev()          { s_cmd = C_PREV; }
 void audio_cmd_stop()          { s_cmd = C_STOP; }
 
 // ============================================================
-// ui_statusbar
+// 状态栏
 // ============================================================
 static lv_obj_t *s_lbl_time, *s_lbl_wifi, *s_lbl_bt, *s_lbl_bat, *s_bar_bat;
 static int base_h, base_m, base_s, base_d, base_mon;
@@ -977,7 +962,7 @@ void statusbar_refresh() {
   lv_obj_set_style_text_color(s_lbl_bt, lv_color_hex(bt_on ? C_ACCENT : C_DIM), 0);
   int pct = bat_percent();
   if (pct < 0) {
-    lv_label_set_text(s_lbl_bat, LV_SYMBOL_USB);
+    lv_label_set_text(s_lbl_bat, "USB");
   } else {
     if (bat_charging()) lv_label_set_text_fmt(s_lbl_bat, LV_SYMBOL_CHARGE "%d", pct);
     else                lv_label_set_text_fmt(s_lbl_bat, "%d", pct);
@@ -988,7 +973,7 @@ void statusbar_refresh() {
 }
 
 // ============================================================
-// ui_music
+// 音乐页 UI
 // ============================================================
 static std::vector<String> s_tracks;
 static bool prov(int idx, char *out, size_t maxLen) {
@@ -1016,8 +1001,7 @@ static void scan_music() {
       String name = f.name();
       if (name.startsWith(".") || name.startsWith("._")) continue;
       if (!f.isDirectory() && ext_ok(name)) {
-        String full = String(dirs[d]) + (dirs[d][1] ? "/" : "") + name;
-        s_tracks.push_back(full);
+        s_tracks.push_back(String(f.path()));
       }
     }
   }
@@ -1032,7 +1016,7 @@ static void scan_music() {
 void ui_music_build_list(lv_obj_t *scr) {
   scan_music();
   lv_obj_t *t = lv_label_create(scr);
-  lv_label_set_text_fmt(t, "音乐 (%d)", s_tracks.size());
+  lv_label_set_text_fmt(t, "音乐 (%d)", (int)s_tracks.size());
   lv_obj_set_style_text_font(t, F20, 0);
   lv_obj_set_style_text_color(t, lv_color_hex(C_TEXT), 0);
   lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 40);
@@ -1053,7 +1037,7 @@ void ui_music_build_list(lv_obj_t *scr) {
   lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(list, 0, 0);
   lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_column(list, 0, 0);
+  lv_obj_set_style_pad_row(list, 4, 0);
   lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
 
   int cur = audio_index();
@@ -1088,8 +1072,9 @@ void ui_music_build_list(lv_obj_t *scr) {
   }
 }
 
-static lv_obj_t *s_pscr = NULL, *s_img, *s_tlbl, *s_albl, *s_bar, *s_tcur, *s_tlen,
-                *s_playic, *s_modeic, *s_lrc1, *s_lrc2;
+// ---- 播放器页 (封面做全屏背景 + 半透明信息层) ----
+static lv_obj_t *s_pscr = NULL, *s_img, *s_tlbl, *s_lrc1, *s_lrc2,
+                *s_bar, *s_tcur, *s_tlen, *s_playic, *s_modeic;
 static lv_timer_t *s_tmr = NULL;
 static uint32_t s_seen_meta = 0, s_seen_cover = 0;
 static int s_lrc_idx = -2;
@@ -1097,11 +1082,12 @@ static int s_lrc_idx = -2;
 static void fmt_ms(char *buf, int ms) { snprintf(buf, 8, "%d:%02d", ms / 60000, (ms / 1000) % 60); }
 
 static void player_timer(lv_timer_t *t) {
-  if (!s_pscr || !lv_obj_is_valid(s_pscr)) { lv_timer_del(t); s_tmr = NULL; return; }
+  if (!s_pscr) { lv_timer_del(t); s_tmr = NULL; return; }
   if (audio_meta_ver() != s_seen_meta) {
     s_seen_meta = audio_meta_ver();
-    lv_label_set_text(s_tlbl, audio_title());
-    lv_label_set_text(s_albl, audio_artist());
+    char line[200];
+    snprintf(line, sizeof(line), "%s - %s", audio_title(), audio_artist());
+    lv_label_set_text(s_tlbl, line);
   }
   lv_label_set_text(s_playic, audio_status_raw() == 1 ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
   int cur = audio_cur_ms(), len = audio_len_ms();
@@ -1114,14 +1100,13 @@ static void player_timer(lv_timer_t *t) {
   size_t clen; uint32_t gen;
   const uint8_t *cov = audio_cover(clen, gen);
   if (cov && gen != s_seen_cover) {
-    size_t n = clen;
-    uint8_t *tmp = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+    uint8_t *tmp = (uint8_t *)heap_caps_malloc(clen, MALLOC_CAP_SPIRAM);
     if (tmp) {
-      memcpy(tmp, cov, n);
+      memcpy(tmp, cov, clen);
       uint32_t g2; size_t l2;
       audio_cover(l2, g2);
       if (g2 == gen) {
-        lv_image_dsc_t *dsc = jpg_to_lv_image(tmp, n);
+        lv_image_dsc_t *dsc = jpg_to_lv_image(tmp, clen);
         if (dsc) {
           lv_image_set_src(s_img, dsc);
           lv_obj_clear_flag(s_img, LV_OBJ_FLAG_HIDDEN);
@@ -1139,7 +1124,16 @@ static void player_timer(lv_timer_t *t) {
     const LrcLine *L2 = lrc_at(li + 1);
     lv_label_set_text(s_lrc1, L1 ? L1->text : "");
     lv_label_set_text(s_lrc2, L2 ? L2->text : "");
-    lv_obj_fade_in(s_lrc1, 250);
+    lv_obj_set_style_opa(s_lrc1, LV_OPA_TRANSP, 0);
+    lv_anim_t fa;
+    lv_anim_init(&fa);
+    lv_anim_set_var(&fa, s_lrc1);
+    lv_anim_set_exec_cb(&fa, [](void *var, int32_t v) {
+      lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+    });
+    lv_anim_set_values(&fa, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_time(&fa, 250);
+    lv_anim_start(&fa);
   }
 }
 
@@ -1150,14 +1144,23 @@ static void btn_mode_cb(lv_event_t *) {
   audio_cycle_mode();
   lv_label_set_text(s_modeic, audio_mode_raw() == 1 ? "单曲" : "循环");
 }
+static void player_del_cb(lv_event_t *) { s_pscr = NULL; }
 
 void ui_music_build_player(lv_obj_t *scr) {
   s_pscr = scr;
   s_seen_meta = 0; s_seen_cover = 0; s_lrc_idx = -2;
+  lv_obj_add_event_cb(scr, player_del_cb, LV_EVENT_DELETE, NULL);
+
+  s_img = lv_image_create(scr);
+  lv_obj_set_size(s_img, 240, 240);
+  lv_obj_align(s_img, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
+
   lv_obj_t *bk = lv_button_create(scr);
   lv_obj_set_size(bk, 34, 34);
   lv_obj_align(bk, LV_ALIGN_TOP_LEFT, 8, 36);
-  lv_obj_set_style_bg_color(bk, lv_color_hex(C_CARD), 0);
+  lv_obj_set_style_bg_color(bk, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(bk, LV_OPA_60, 0);
   lv_obj_set_style_radius(bk, 17, 0);
   lv_obj_set_style_border_width(bk, 0, 0);
   lv_obj_add_event_cb(bk, [](lv_event_t *) { page_pop(); }, LV_EVENT_CLICKED, NULL);
@@ -1165,54 +1168,52 @@ void ui_music_build_player(lv_obj_t *scr) {
   lv_label_set_text(ic, LV_SYMBOL_LEFT);
   lv_obj_center(ic);
 
-  s_img = lv_image_create(scr);
-  lv_obj_set_size(s_img, 120, 120);
-  lv_obj_align(s_img, LV_ALIGN_TOP_MID, 0, 42);
-  lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
-
   s_tlbl = lv_label_create(scr);
-  lv_obj_set_width(s_tlbl, 224);
-  lv_label_set_long_mode(s_tlbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
+  lv_obj_set_width(s_tlbl, 228);
+  lv_label_set_long_mode(s_tlbl, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_font(s_tlbl, F16, 0);
   lv_obj_set_style_text_color(s_tlbl, lv_color_hex(C_TEXT), 0);
-  lv_obj_align(s_tlbl, LV_ALIGN_TOP_MID, 0, 168);
-  s_albl = lv_label_create(scr);
-  lv_obj_set_width(s_albl, 224);
-  lv_label_set_long_mode(s_albl, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_font(s_albl, F16, 0);
-  lv_obj_set_style_text_color(s_albl, lv_color_hex(C_DIM), 0);
-  lv_obj_align(s_albl, LV_ALIGN_TOP_MID, 0, 190);
-
-  s_bar = lv_bar_create(scr);
-  lv_obj_set_size(s_bar, 210, 6);
-  lv_obj_align(s_bar, LV_ALIGN_TOP_MID, 0, 212);
-  lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x3A4452), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s_bar, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
-  s_tcur = lv_label_create(scr);
-  lv_obj_set_style_text_font(s_tcur, F16, 0);
-  lv_obj_set_style_text_color(s_tcur, lv_color_hex(C_DIM), 0);
-  lv_obj_align(s_tcur, LV_ALIGN_TOP_LEFT, 16, 222);
-  s_tlen = lv_label_create(scr);
-  lv_obj_set_style_text_font(s_tlen, F16, 0);
-  lv_obj_set_style_text_color(s_tlen, lv_color_hex(C_DIM), 0);
-  lv_obj_align(s_tlen, LV_ALIGN_TOP_RIGHT, -16, 222);
+  lv_obj_set_style_bg_color(s_tlbl, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(s_tlbl, LV_OPA_50, 0);
+  lv_obj_set_style_pad_hor(s_tlbl, 6, 0);
+  lv_obj_set_style_radius(s_tlbl, 6, 0);
+  lv_obj_align(s_tlbl, LV_ALIGN_TOP_MID, 0, 78);
 
   s_lrc1 = lv_label_create(scr);
   lv_obj_set_width(s_lrc1, 228);
   lv_label_set_long_mode(s_lrc1, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_font(s_lrc1, F16, 0);
   lv_obj_set_style_text_color(s_lrc1, lv_color_hex(C_TEXT), 0);
-  lv_obj_align(s_lrc1, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(s_lrc1, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(s_lrc1, LV_OPA_40, 0);
+  lv_obj_set_style_pad_hor(s_lrc1, 6, 0);
+  lv_obj_set_style_radius(s_lrc1, 6, 0);
+  lv_obj_align(s_lrc1, LV_ALIGN_TOP_MID, 0, 108);
   s_lrc2 = lv_label_create(scr);
   lv_obj_set_width(s_lrc2, 228);
   lv_label_set_long_mode(s_lrc2, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_font(s_lrc2, F16, 0);
   lv_obj_set_style_text_color(s_lrc2, lv_color_hex(C_DIM), 0);
-  lv_obj_align(s_lrc2, LV_ALIGN_TOP_MID, 0, 20);
+  lv_obj_align(s_lrc2, LV_ALIGN_TOP_MID, 0, 130);
+
+  s_bar = lv_bar_create(scr);
+  lv_obj_set_size(s_bar, 210, 6);
+  lv_obj_align(s_bar, LV_ALIGN_TOP_MID, 0, 152);
+  lv_obj_set_style_bg_color(s_bar, lv_color_hex(0x3A4452), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(s_bar, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
+  s_tcur = lv_label_create(scr);
+  lv_obj_set_style_text_font(s_tcur, F16, 0);
+  lv_obj_set_style_text_color(s_tcur, lv_color_hex(C_TEXT), 0);
+  lv_obj_align(s_tcur, LV_ALIGN_TOP_LEFT, 16, 160);
+  s_tlen = lv_label_create(scr);
+  lv_obj_set_style_text_font(s_tlen, F16, 0);
+  lv_obj_set_style_text_color(s_tlen, lv_color_hex(C_TEXT), 0);
+  lv_obj_align(s_tlen, LV_ALIGN_TOP_RIGHT, -16, 160);
 
   lv_obj_t *row = lv_obj_create(scr);
-  lv_obj_set_size(row, 228, 44);
-  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -6);
+  lv_obj_set_size(row, 228, 48);
+  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -4);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -1221,9 +1222,10 @@ void ui_music_build_player(lv_obj_t *scr) {
 
   auto mkbtn = [&](const char *sym, lv_event_cb_t cb, bool big) {
     lv_obj_t *b = lv_button_create(row);
-    lv_obj_set_size(b, 44, 40);
-    lv_obj_set_style_bg_color(b, lv_color_hex(C_CARD), 0);
-    lv_obj_set_style_radius(b, 20, 0);
+    lv_obj_set_size(b, 46, 42);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_60, 0);
+    lv_obj_set_style_radius(b, 21, 0);
     lv_obj_set_style_border_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *l = lv_label_create(b);
@@ -1244,7 +1246,7 @@ void ui_music_build_player(lv_obj_t *scr) {
 }
 
 // ============================================================
-// ui_pages
+// 页面框架
 // ============================================================
 static lv_obj_t *s_stack[8];
 static int s_top = -1;
@@ -1359,9 +1361,6 @@ static void ble_cb(lv_event_t *e) {
   if (on) { btStart(); toast_show("蓝牙 BLE 已开启", 2000); }
   else    { if (btStarted()) btStop(); toast_show("蓝牙已关闭", 2000); }
 }
-static void sleep_switch_cb(lv_event_t *e) {
-  store_set_bool("sleep_save", lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED));
-}
 static void deep_sleep_cb(lv_event_t *) {
   confirm_dialog("深度睡眠", "将停止所有功能, 进入最低功耗。\n唤醒: 按BOOT键(等于重启)。\n确认进入?", power_enter_deep_sleep);
 }
@@ -1397,15 +1396,9 @@ static void build_settings(lv_obj_t *scr) {
   if (store_get_bool("ble_en", false)) lv_obj_add_state(sb, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sb, ble_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-  lv_obj_t *rs = mk_row(scr, 228, "熄屏=超级省电");
-  lv_obj_t *ss = lv_switch_create(rs);
-  lv_obj_align(ss, LV_ALIGN_RIGHT_MID, -8, 0);
-  if (store_get_bool("sleep_save", true)) lv_obj_add_state(ss, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(ss, sleep_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
   lv_obj_t *bd = lv_button_create(scr);
   lv_obj_set_size(bd, 224, 40);
-  lv_obj_align(bd, LV_ALIGN_TOP_MID, 0, 278);
+  lv_obj_align(bd, LV_ALIGN_TOP_MID, 0, 236);
   lv_obj_set_style_bg_color(bd, lv_color_hex(0x8A5A32), 0);
   lv_obj_add_event_cb(bd, deep_sleep_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *ld = lv_label_create(bd);
@@ -1415,7 +1408,7 @@ static void build_settings(lv_obj_t *scr) {
 
   lv_obj_t *bf = lv_button_create(scr);
   lv_obj_set_size(bf, 224, 40);
-  lv_obj_align(bf, LV_ALIGN_TOP_MID, 0, 324);
+  lv_obj_align(bf, LV_ALIGN_TOP_MID, 0, 284);
   lv_obj_set_style_bg_color(bf, lv_color_hex(0x4A3238), 0);
   lv_obj_add_event_cb(bf, factory_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *lf = lv_label_create(bf);
@@ -1430,11 +1423,13 @@ static void about_tick(lv_timer_t *) {
     int mv = bat_voltage_mv(), pct = bat_percent();
     uint32_t free_ps = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024;
     lv_label_set_text_fmt(s_about_lbl,
-      "电池: %s  PSRAM余量: %uKB  电量:%d%%",
+      "电池: %s  PSRAM: %uKB  电量: %d%%",
       mv ? "在线" : "USB/无电池", (unsigned)free_ps, pct < 0 ? 0 : pct);
   }
 }
+static void about_del_cb(lv_event_t *) { s_about_lbl = NULL; }
 static void build_about(lv_obj_t *scr) {
+  lv_obj_add_event_cb(scr, about_del_cb, LV_EVENT_DELETE, NULL);
   mk_title(scr, "关于设备");
   mk_back(scr);
   lv_obj_t *info = lv_label_create(scr);
@@ -1452,7 +1447,6 @@ static void build_about(lv_obj_t *scr) {
   lv_obj_set_style_text_font(s_about_lbl, F16, 0);
   lv_obj_set_style_text_color(s_about_lbl, lv_color_hex(C_DIM), 0);
   lv_obj_align(s_about_lbl, LV_ALIGN_BOTTOM_MID, 0, -12);
-  lv_timer_create(about_tick, 1000, NULL);
 }
 
 static void build_page(int id, lv_obj_t *scr) {
@@ -1480,15 +1474,14 @@ void page_open(int id) {
 }
 void page_pop() {
   if (s_top <= 0) return;
-  lv_obj_t *cur = s_stack[s_top];
   s_top--;
   lv_screen_load_anim(s_stack[s_top], LV_SCREEN_LOAD_ANIM_MOVE_RIGHT, 250, 0, true);
 }
 
 // ============================================================
-// power_state
+// 电源状态机
 // ============================================================
-static uint8_t s_st = 0; // 0=ON 1=SCREEN_OFF 2=SAVE
+static uint8_t s_st = 0; // 0=亮屏 1=熄屏(播放继续) 2=超级省电
 
 bool power_ui_active() { return s_st == 0; }
 
@@ -1511,18 +1504,25 @@ static void fade_bl(int from, int to) {
   }
   backlight_set(to);
 }
-static void enter_sleep(bool super_save) {
-  s_st = super_save ? 2 : 1;
+
+// 方案A: 熄屏, 音乐继续, 音量键有效, 不唤醒屏幕
+static void enter_screen_off() {
+  s_st = 1;
   g_ui_ready = false;
+  dialog_close();
   fade_bl(backlight_get(), 0);
-  if (super_save) {
-    audio_cmd_stop();
-    apply_radio(false);
-    setCpuFrequencyMhz(80);
-    Serial.println("== 超级省电 ==");
-  } else {
-    Serial.println("== 普通熄屏 ==");
-  }
+  Serial.println("== 熄屏 (音乐继续) ==");
+}
+// 超级省电: 停音乐, 关射频, 降频
+static void enter_super_save() {
+  s_st = 2;
+  g_ui_ready = false;
+  dialog_close();
+  fade_bl(backlight_get(), 0);
+  audio_cmd_stop();
+  apply_radio(false);
+  setCpuFrequencyMhz(80);
+  Serial.println("== 超级省电 ==");
 }
 static void wake() {
   if (s_st == 2) {
@@ -1547,9 +1547,10 @@ void power_enter_deep_sleep() {
   lv_screen_load_anim(scr, LV_SCREEN_LOAD_ANIM_FADE_IN, 300, 0, false);
   delay(500);
   fade_bl(backlight_get(), 0);
+  audio_cmd_stop();
   WiFi.mode(WIFI_OFF);
   if (btStarted()) btStop();
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << KEY_BOOT, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY_BOOT, 0);
   delay(100);
   esp_deep_sleep_start();
 }
@@ -1561,19 +1562,18 @@ static void handle_key(KeyEvent ev) {
     if (vol < 0) vol = 0;
     if (vol > 100) vol = 100;
     store_set_u8("volume", vol);
-    audio_apply_volume();
+    audio_apply_volume();          // 熄屏/省电下也真实生效, 不唤醒屏幕
     if (s_st == 0) toast_volume(vol);
     return;
   }
   if (ev == KEY_EV_PWR_SHORT) {
-    if (s_st == 0) enter_sleep(store_get_bool("sleep_save", true));
+    if (s_st == 0) enter_screen_off();   // 短按: 仅熄屏
     else wake();
     return;
   }
   if (ev == KEY_EV_PWR_LONG) {
-    if (s_st == 0) {
-      enter_sleep(true);
-    } else {
+    if (s_st == 0) enter_super_save();   // 长按: 超级省电
+    else {
       wake();
       confirm_dialog("深度睡眠", "将停止所有功能, 进入最低功耗。\n唤醒: 按BOOT键(等于重启)。\n确认进入?", power_enter_deep_sleep);
     }
