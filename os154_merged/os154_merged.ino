@@ -271,7 +271,9 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
 void touch_init() {
   Wire.begin(TP_SDA, TP_SCL);
   Wire.setClock(400000);
-  lv_indev_t *indev = lv_indev_create(LV_INDEV_TYPE_POINTER);
+  lv_indev_t *indev = lv_indev_create();
+  lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+
   lv_indev_set_read_cb(indev, touch_cb);
   lv_indev_set_display(indev, g_disp);
   Wire.beginTransmission(TP_ADDR); Wire.write(0x00);
@@ -341,7 +343,15 @@ void font_mgr_init() {
   g_f16 = lv_tiny_ttf_create_file("S:" FONT_PATH, 16);
   g_f20 = lv_tiny_ttf_create_file("S:" FONT_PATH, 20);
   g_f28 = lv_tiny_ttf_create_file("S:" FONT_PATH, 28);
+    if (g_f16) g_f16->fallback = &lv_font_montserrat_14;
+  if (g_f20) g_f20->fallback = &lv_font_montserrat_14;
+  if (g_f28) g_f28->fallback = &lv_font_montserrat_14;
+  if (g_f16) g_f16->fallback = &lv_font_montserrat_14;
+  if (g_f20) g_f20->fallback = &lv_font_montserrat_14;
+  if (g_f28) g_f28->fallback = &lv_font_montserrat_14;
   g_font_ok = (g_f16 && g_f20 && g_f28);
+
+
   Serial.println(g_font_ok ? "font OK" : "tiny_ttf FAILED");
 }
 
@@ -1367,7 +1377,7 @@ static void build_home(lv_obj_t *scr) {
   }, LV_EVENT_SCREEN_LOADED, clock);
 
   static const char *names[4] = {"音乐", "书籍", "设置", "关于"};
-  static const char *icons[4] = {LV_SYMBOL_AUDIO, LV_SYMBOL_LIST, LV_SYMBOL_SETTINGS, LV_SYMBOL_INFO};
+  static const char *icons[4] = {LV_SYMBOL_AUDIO, LV_SYMBOL_LIST, LV_SYMBOL_SETTINGS, LV_SYMBOL_FILE};
   for (int i = 0; i < 4; i++) {
     lv_obj_t *b = lv_button_create(scr);
     lv_obj_set_size(b, 108, 66);
