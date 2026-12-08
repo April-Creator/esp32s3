@@ -1,0 +1,59 @@
+name: Build ESP32-S3 Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: '1.2.2'
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install platform + libs
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "lvgl@9.3.0"
+          arduino-cli lib install "GFX Library for Arduino@1.6.0"
+          arduino-cli lib install "ESP32-audioI2S@3.4.0"
+          arduino-cli lib install "JPEGDEC"
+          # 启用 LVGL 内置 TTF 引擎
+          sed -i 's/#define LV_USE_TINY_TTF 0/#define LV_USE_TINY_TTF 1/' ~/Arduino/libraries/lvgl/src/lv_conf_internal.h
+          grep -n "LV_USE_TINY_TTF 1" ~/Arduino/libraries/lvgl/src/lv_conf_internal.h | head -3
+
+      - name: Compile
+        run: |
+          mkdir -p output
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=fatflash,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
+            --build-path ./build \
+            --output-dir ./output \
+            ./os154_merged
+
+      - name: Merge bin (bootloader + partitions + app)
+        run: |
+          pip install esptool
+          python -m esptool --chip esp32s3 merge-bin -o ./output/merged.bin \
+            --flash_mode dio --flash_size 16MB --flash_freq 80m \
+            0x0    ./build/os154_merged.ino.bootloader.bin \
+            0x8000 ./build/os154_merged.ino.partitions.bin \
+            0xe000 ./build/os154_merged.ino.boot_app0.bin \
+            0x10000 ./build/os154_merged.ino.bin
+          ls -la ./output/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-bin
+          path: ./output/merged.bin
+          retention-days: 30
