@@ -16,7 +16,6 @@ jobs:
         with:
           version: '1.2.2'
           token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Install platform + libs
         run: |
           arduino-cli config init --overwrite
@@ -25,17 +24,15 @@ jobs:
           arduino-cli core install esp32:esp32
           arduino-cli lib install "lvgl@9.3.0"
           arduino-cli lib install "GFX Library for Arduino@1.6.0"
+          arduino-cli lib install "JPEGDEC"
           mkdir -p ~/Arduino/libraries
           git clone --depth 1 https://github.com/schreibfaul1/ESP32-audioI2S.git ~/Arduino/libraries/ESP32-audioI2S
 
-          arduino-cli lib install "JPEGDEC"
-          # 启用 LVGL 内置 TTF 引擎
-          sed -i 's/#define LV_USE_TINY_TTF 0/#define LV_USE_TINY_TTF 1/' ~/Arduino/libraries/lvgl/src/lv_conf_internal.h
-          grep -n "LV_USE_TINY_TTF 1" ~/Arduino/libraries/lvgl/src/lv_conf_internal.h | head -3
 
       - name: Compile
         run: |
           mkdir -p output
+          cp lv_conf.h ~/Arduino/libraries/lv_conf.h
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=fatflash,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
             --build-path ./build \
