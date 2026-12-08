@@ -116,10 +116,11 @@ void handle_key(KeyEvent ev);
 #define TP_SDA    42
 #define TP_SCL    41
 #define TP_ADDR   0x15
+#define TP_RST   47
 #define TP_SWAP_XY  0
 #define TP_FLIP_X   0
 #define TP_FLIP_Y   0
-#define TP_DEBUG    0
+#define TP_DEBUG    1
 
 #define KEY_BOOT  0
 #define KEY_PLUS  4
@@ -234,7 +235,7 @@ uint8_t keys_pop() {
 // 显示
 // ============================================================
 Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED);
-Arduino_GFX *gfx = new Arduino_GC9107(bus, LCD_RST, 0, true);
+Arduino_GFX *gfx = new Arduino_ST7789(bus, LCD_RST, 0, true, 240, 240);
 lv_display_t *g_disp = NULL;
 bool g_ui_ready = false;
 static int s_bl = 0;
@@ -273,19 +274,47 @@ int  backlight_get() { return s_bl; }
 // ============================================================
 // 触摸 CST816
 // ============================================================
+static uint8_t s_tp_addr = 0;   // 实际探测到的触摸芯片地址
+
+// 扫描触摸芯片: 常见地址优先, 全总线扫描兜底(避开音频/IMU)
+static uint8_t tp_scan() {
+  const uint8_t known[] = {0x15, 0x38, 0x14};   // CST816 / FT6336 / FT5x06
+  for (int i = 0; i < 3; i++) {
+    Wire.beginTransmission(known[i]);
+    if (Wire.endTransmission() == 0) return known[i];
+  }
+  for (uint8_t a = 1; a < 127; a++) {
+    if (a == 0x18 || a == 0x40 || a == 0x41 || a == 0x42 || a == 0x43 || a == 0x6A || a == 0x6B) continue;
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) return a;
+  }
+  return 0;
+}
+
 static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
+  if (!s_tp_addr) { data->state = LV_INDEV_STATE_RELEASED; return; }
   uint8_t r[6];
-  Wire.beginTransmission(TP_ADDR);
-  Wire.write(0x02);
-  if (Wire.endTransmission() != 0 || Wire.requestFrom((int)TP_ADDR, (int)6) != 6) {
+  Wire.beginTransmission(s_tp_addr);
+  Wire.write(0x01);                    // 从 GestureID 开始连读 6 字节
+  if (Wire.endTransmission() != 0 || Wire.requestFrom((int)s_tp_addr, (int)6) != 6) {
     data->state = LV_INDEV_STATE_RELEASED;
     return;
   }
   for (int i = 0; i < 6; i++) r[i] = Wire.read();
-  int pts = r[0] & 0x0F;
-  if (pts >= 1) {
-    int x = ((r[1] & 0x0F) << 8) | r[2];
-    int y = ((r[3] & 0x0F) << 8) | r[4];
+  // 布局: [Gesture, FingerNum, XH, XL, YH, YL]
+  int pts = r[1] & 0x0F;
+  if (pts > 2) pts = 0;
+  int x = ((r[2] & 0x0F) << 8) | r[3];
+  int y = ((r[4] & 0x0F) << 8) | r[5];
+#if TP_DEBUG
+  static uint32_t last = 0;
+  if (millis() - last > 300) {
+    Serial.printf("TP: %02X %02X %02X %02X %02X %02X -> n=%d x=%d y=%d\n",
+                  r[0], r[1], r[2], r[3], r[4], r[5], pts, x, y);
+    last = millis();
+  }
+#endif
+  if (pts >= 1 && x < 240 && y < 240) {
 #if TP_SWAP_XY
     int t = x; x = y; y = t;
 #endif
@@ -295,27 +324,39 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *data) {
 #if TP_FLIP_Y
     y = LCD_H - 1 - y;
 #endif
-#if TP_DEBUG
-    static uint32_t last = 0;
-    if (millis() - last > 200) { Serial.printf("touch x=%d y=%d\n", x, y); last = millis(); }
-#endif
-    data->point.x = x; data->point.y = y;
+    data->point.x = x;
+    data->point.y = y;
     data->state = LV_INDEV_STATE_PRESSED;
   } else data->state = LV_INDEV_STATE_RELEASED;
 }
 
 void touch_init() {
+  // 先给触摸芯片一个干净的复位脉冲 (TP_RST=GPIO47)
+  pinMode(TP_RST, OUTPUT);
+  digitalWrite(TP_RST, LOW);
+  delay(10);
+  digitalWrite(TP_RST, HIGH);
+  delay(100);                      // CST816 复位后需要稳定时间
+
   Wire.begin(TP_SDA, TP_SCL);
   Wire.setClock(400000);
+  s_tp_addr = tp_scan();
+  if (!s_tp_addr) {
+    Serial.println("touch: NO device on TP bus (41/42)!");
+    return;
+  }
+  Serial.printf("touch: device found at 0x%02X\n", s_tp_addr);
+  if (s_tp_addr == 0x15) {         // CST816: 关闭2秒自动休眠
+    Wire.beginTransmission(0x15);
+    Wire.write(0xF9); Wire.write(0xFF);
+    Wire.endTransmission();
+  }
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touch_cb);
   lv_indev_set_display(indev, g_disp);
-  Wire.beginTransmission(TP_ADDR); Wire.write(0x00);
-  if (Wire.endTransmission() == 0 && Wire.requestFrom((int)TP_ADDR, (int)1) == 1) {
-    Serial.printf("CST816 ok, chipID=0x%02X\n", Wire.read());
-  } else Serial.println("CST816 NOT FOUND!");
 }
+
 
 // ============================================================
 // 字体 (SD卡TTF流式加载, 不占RAM; 需 lv_conf.h 开 FILE_SUPPORT)
