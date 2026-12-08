@@ -1,5 +1,5 @@
 /* os154_merged.ino — ESP32-S3-Touch-LCD-1.54 (SKU 33869) 完整固件
- * v0.3.2: M1骨架 + M2音乐引擎 + M3元数据/封面/歌词
+ * v0.3.3: 类型前置 + 手动原型, 规避 Arduino .ino 原型生成器缺陷
  * 适配: esp32 core 3.2.0 + lvgl 9.3.0 + GFX 1.6.0 + ESP32-audioI2S(master)
  */
 
@@ -19,15 +19,37 @@
 #include <algorithm>
 
 // ============================================================
-// 前向声明
+// 类型定义 (必须在任何函数之前 — Arduino 原型生成器的要求)
 // ============================================================
 enum PageId : int { PAGE_HOME=0, PAGE_SETTINGS, PAGE_ABOUT, PAGE_MUSIC_LIST, PAGE_MUSIC_PLAYER };
+
+enum KeyEvent : uint8_t {
+  KEY_EV_NONE = 0,
+  KEY_EV_PWR_SHORT, KEY_EV_PWR_LONG, KEY_EV_VOLP, KEY_EV_VOLM,
+};
+
+struct TrackDetail {
+  char title[96];
+  char artist[96];
+  char album[96];
+  uint8_t *jpg;
+  size_t   jpg_len;
+};
+
+struct LrcLine { uint32_t ms; char text[120]; };
+
+typedef bool (*TrackProvider)(int idx, char *out, size_t maxLen);
+
+// ============================================================
+// 前向声明
+// ============================================================
 void page_open(int id);
 void page_pop();
 bool power_ui_active();
 void statusbar_refresh();
 void power_enter_deep_sleep();
 void audio_apply_volume();
+void audio_cmd_play(int idx);
 void audio_cmd_stop();
 void audio_cmd_toggle();
 void audio_cmd_next();
@@ -36,6 +58,10 @@ void audio_cycle_mode();
 int  audio_volume();
 void sd_lock();
 void sd_unlock();
+void dialog_close();
+void toast_show(const char *txt, int ms);
+void toast_volume(int vol);
+void confirm_dialog(const char *title, const char *msg, void (*on_ok)());
 
 extern lv_display_t *g_disp;
 extern bool g_ui_ready;
@@ -61,6 +87,19 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #ifndef LV_SCREEN_LOAD_ANIM_OVER_TOP
 #define LV_SCREEN_LOAD_ANIM_OVER_TOP LV_SCR_LOAD_ANIM_OVER_TOP
 #endif
+
+// ============================================================
+// 手动原型 (带自定义类型参数的函数 — 生成器不再自行生成)
+// ============================================================
+void push_ev(KeyEvent e);
+uint8_t keys_pop();
+void parse_id3(File &f, TrackDetail &out);
+void parse_flac(File &f, TrackDetail &out);
+bool meta_extract(const char *path, TrackDetail &out);
+bool lrc_load_for(const char *musicPath);
+const LrcLine *lrc_at(int i);
+void audio_set_provider(TrackProvider p, int size);
+void handle_key(KeyEvent ev);
 
 // ============================================================
 // config
@@ -107,7 +146,7 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define SD_D3  14
 
 #define FONT_PATH "/fonts/osfont.ttf"
-#define FW_VERSION "v0.3.2"
+#define FW_VERSION "v0.3.3"
 
 #define C_BG     0x10141A
 #define C_CARD   0x1D2430
@@ -163,14 +202,11 @@ bool bat_charging() { return digitalRead(PIN_CHG) == LOW; }
 // ============================================================
 // 按键
 // ============================================================
-enum KeyEvent : uint8_t {
-  KEY_EV_NONE = 0,
-  KEY_EV_PWR_SHORT, KEY_EV_PWR_LONG, KEY_EV_VOLP, KEY_EV_VOLM,
-};
 struct KState { uint8_t pin; bool down; uint32_t t_down; bool long_fired; };
 static KState ks[3] = { {KEY_BOOT,false,0,false}, {KEY_PLUS,false,0,false}, {KEY_PWR,false,0,false} };
 static KeyEvent evq[8]; static uint8_t qh = 0, qt = 0;
-static void push_ev(KeyEvent e) { if ((uint8_t)(qh - qt) < 8) evq[qh++ & 7] = e; }
+
+void push_ev(KeyEvent e) { if ((uint8_t)(qh - qt) < 8) evq[qh++ & 7] = e; }
 
 void keys_init() { for (auto &k : ks) pinMode(k.pin, INPUT_PULLUP); }
 
@@ -273,7 +309,6 @@ void touch_init() {
   Wire.setClock(400000);
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-
   lv_indev_set_read_cb(indev, touch_cb);
   lv_indev_set_display(indev, g_disp);
   Wire.beginTransmission(TP_ADDR); Wire.write(0x00);
@@ -343,22 +378,16 @@ void font_mgr_init() {
   g_f16 = lv_tiny_ttf_create_file("S:" FONT_PATH, 16);
   g_f20 = lv_tiny_ttf_create_file("S:" FONT_PATH, 20);
   g_f28 = lv_tiny_ttf_create_file("S:" FONT_PATH, 28);
-    if (g_f16) g_f16->fallback = &lv_font_montserrat_14;
-  if (g_f20) g_f20->fallback = &lv_font_montserrat_14;
-  if (g_f28) g_f28->fallback = &lv_font_montserrat_14;
   if (g_f16) g_f16->fallback = &lv_font_montserrat_14;
   if (g_f20) g_f20->fallback = &lv_font_montserrat_14;
   if (g_f28) g_f28->fallback = &lv_font_montserrat_14;
   g_font_ok = (g_f16 && g_f20 && g_f28);
-
-
   Serial.println(g_font_ok ? "font OK" : "tiny_ttf FAILED");
 }
 
 // ============================================================
 // UI 公共 (Toast / 音量提示 / 确认框)
 // ============================================================
-void dialog_close();
 static lv_obj_t *s_toast = NULL;
 static lv_timer_t *s_toast_t = NULL;
 static void toast_kill(lv_timer_t *t) {
@@ -479,14 +508,6 @@ void confirm_dialog(const char *title, const char *msg, void (*on_ok)()) {
 // ============================================================
 // 元数据 (ID3/FLAC)
 // ============================================================
-struct TrackDetail {
-  char title[96];
-  char artist[96];
-  char album[96];
-  uint8_t *jpg;
-  size_t   jpg_len;
-};
-
 static void put_utf8(char *&o, uint32_t cp) {
   if (cp < 0x80) *o++ = cp;
   else if (cp < 0x800) { *o++ = 0xC0 | (cp >> 6); *o++ = 0x80 | (cp & 0x3F); }
@@ -533,7 +554,7 @@ static bool str_icontains(const char *hay, const char *needle) {
   return false;
 }
 
-static void parse_id3(File &f, TrackDetail &out) {
+void parse_id3(File &f, TrackDetail &out) {
   uint8_t h[10];
   if (f.read(h, 10) != 10) return;
   if (memcmp(h, "ID3", 3) != 0) return;
@@ -592,7 +613,7 @@ static void parse_id3(File &f, TrackDetail &out) {
   }
 }
 
-static void parse_flac(File &f, TrackDetail &out) {
+void parse_flac(File &f, TrackDetail &out) {
   f.seek(4);
   for (;;) {
     uint8_t bh[4];
@@ -681,7 +702,6 @@ bool meta_extract(const char *path, TrackDetail &out) {
 // ============================================================
 // LRC 歌词
 // ============================================================
-struct LrcLine { uint32_t ms; char text[120]; };
 static std::vector<LrcLine> s_lines;
 
 static bool parse_tag(const char *s, uint32_t &ms, const char *&next) {
@@ -799,7 +819,6 @@ lv_image_dsc_t *jpg_to_lv_image(const uint8_t *jpg, size_t len) {
 static Audio s_audio;
 static SemaphoreHandle_t s_sdMux = NULL;
 static TaskHandle_t s_taskH = NULL;
-typedef bool (*TrackProvider)(int idx, char *out, size_t maxLen);
 static TrackProvider s_prov = NULL;
 static volatile int s_plsize = 0;
 static volatile int s_idx = -1;
@@ -1572,7 +1591,6 @@ static void fade_bl(int from, int to) {
   backlight_set(to);
 }
 
-// 短按电源键: 熄屏, 音乐继续, 音量键有效
 static void enter_screen_off() {
   s_st = 1;
   g_ui_ready = false;
@@ -1580,7 +1598,6 @@ static void enter_screen_off() {
   fade_bl(backlight_get(), 0);
   Serial.println("== 熄屏 (音乐继续) ==");
 }
-// 长按电源键: 停音乐, 关射频, 降频
 static void enter_super_save() {
   s_st = 2;
   g_ui_ready = false;
@@ -1622,7 +1639,7 @@ void power_enter_deep_sleep() {
   esp_deep_sleep_start();
 }
 
-static void handle_key(KeyEvent ev) {
+void handle_key(KeyEvent ev) {
   if (ev == KEY_EV_VOLP || ev == KEY_EV_VOLM) {
     int vol = store_get_u8("volume", 60);
     vol += (ev == KEY_EV_VOLP) ? 10 : -10;
