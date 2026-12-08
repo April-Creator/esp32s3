@@ -27,7 +27,7 @@ jobs:
           arduino-cli lib install "GFX Library for Arduino@1.6.0"
           arduino-cli lib install "JPEGDEC"
           mkdir -p ~/Arduino/libraries
-          git clone --depth 1 https://github.com/schreibfaul1/ESP32-audioI2S.git ~/Arduino/libraries/ESP32-audioI2S
+          git clone --depth 1 --branch 3.4.3 https://github.com/schreibfaul1/ESP32-audioI2S.git ~/Arduino/libraries/ESP32-audioI2S
 
       - name: Compile
         run: |
