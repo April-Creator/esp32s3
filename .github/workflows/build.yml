@@ -40,18 +40,16 @@ jobs:
       - name: Merge bin
         run: |
           mkdir -p output
+          echo "--- build 产物 ---"
+          ls -la ./build/*.bin
+          echo "--- 开始合并 ---"
           ESPTOOL=$(find ~/.arduino15/packages/esp32/tools/esptool_py -type f -name esptool | head -1)
           echo "using esptool: $ESPTOOL"
-          ( $ESPTOOL --chip esp32s3 merge_bin -o ./output/merged.bin --flash_mode dio --flash_size 16MB --flash_freq 80m \
+          $ESPTOOL --chip esp32s3 merge_bin -o ./output/merged.bin --flash_mode dio --flash_size 16MB --flash_freq 80m \
               0x0 ./build/os154_merged.ino.bootloader.bin \
               0x8000 ./build/os154_merged.ino.partitions.bin \
-              0xe000 ./build/os154_merged.ino.boot_app0.bin \
-              0x10000 ./build/os154_merged.ino.bin ) \
-          || ( $ESPTOOL --chip esp32s3 merge-bin -o ./output/merged.bin --flash-mode dio --flash-size 16MB --flash-freq 80m \
-              0x0 ./build/os154_merged.ino.bootloader.bin \
-              0x8000 ./build/os154_merged.ino.partitions.bin \
-              0xe000 ./build/os154_merged.ino.boot_app0.bin \
-              0x10000 ./build/os154_merged.ino.bin )
+              0x10000 ./build/os154_merged.ino.bin
+          echo "--- 合并结果 ---"
           ls -la ./output/
 
       - name: Upload artifact
