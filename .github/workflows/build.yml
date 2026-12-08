@@ -16,38 +16,42 @@ jobs:
         with:
           version: '1.2.2'
           token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install platform + libs
         run: |
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
+          arduino-cli core install esp32:esp32@3.2.0
           arduino-cli lib install "lvgl@9.3.0"
           arduino-cli lib install "GFX Library for Arduino@1.6.0"
           arduino-cli lib install "JPEGDEC"
           mkdir -p ~/Arduino/libraries
           git clone --depth 1 https://github.com/schreibfaul1/ESP32-audioI2S.git ~/Arduino/libraries/ESP32-audioI2S
 
-
       - name: Compile
         run: |
-          mkdir -p output
           cp lv_conf.h ~/Arduino/libraries/lv_conf.h
           arduino-cli compile \
-            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=fatflash,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=default_16MB,USBMode=hwcdc,CDCOnBoot=cdc,CPUFreq=240,UploadSpeed=921600" \
             --build-path ./build \
-            --output-dir ./output \
             ./os154_merged
 
-      - name: Merge bin (bootloader + partitions + app)
+      - name: Merge bin
         run: |
-          pip install esptool
-          python -m esptool --chip esp32s3 merge-bin -o ./output/merged.bin \
-            --flash_mode dio --flash_size 16MB --flash_freq 80m \
-            0x0    ./build/os154_merged.ino.bootloader.bin \
-            0x8000 ./build/os154_merged.ino.partitions.bin \
-            0xe000 ./build/os154_merged.ino.boot_app0.bin \
-            0x10000 ./build/os154_merged.ino.bin
+          mkdir -p output
+          ESPTOOL=$(find ~/.arduino15/packages/esp32/tools/esptool_py -type f -name esptool | head -1)
+          echo "using esptool: $ESPTOOL"
+          ( $ESPTOOL --chip esp32s3 merge_bin -o ./output/merged.bin --flash_mode dio --flash_size 16MB --flash_freq 80m \
+              0x0 ./build/os154_merged.ino.bootloader.bin \
+              0x8000 ./build/os154_merged.ino.partitions.bin \
+              0xe000 ./build/os154_merged.ino.boot_app0.bin \
+              0x10000 ./build/os154_merged.ino.bin ) \
+          || ( $ESPTOOL --chip esp32s3 merge-bin -o ./output/merged.bin --flash-mode dio --flash-size 16MB --flash-freq 80m \
+              0x0 ./build/os154_merged.ino.bootloader.bin \
+              0x8000 ./build/os154_merged.ino.partitions.bin \
+              0xe000 ./build/os154_merged.ino.boot_app0.bin \
+              0x10000 ./build/os154_merged.ino.bin )
           ls -la ./output/
 
       - name: Upload artifact
