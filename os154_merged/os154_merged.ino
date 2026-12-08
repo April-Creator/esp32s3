@@ -1,5 +1,5 @@
 /* os154_merged.ino — ESP32-S3-Touch-LCD-1.54 (SKU 33869) 完整固件
- * v0.3.1: M1骨架 + M2音乐引擎 + M3元数据/封面/歌词
+ * v0.3.2: M1骨架 + M2音乐引擎 + M3元数据/封面/歌词
  * 适配: esp32 core 3.2.0 + lvgl 9.3.0 + GFX 1.6.0 + ESP32-audioI2S(master)
  */
 
@@ -34,6 +34,8 @@ void audio_cmd_next();
 void audio_cmd_prev();
 void audio_cycle_mode();
 int  audio_volume();
+void sd_lock();
+void sd_unlock();
 
 extern lv_display_t *g_disp;
 extern bool g_ui_ready;
@@ -42,6 +44,7 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define F16 (g_f16 ? g_f16 : LV_FONT_DEFAULT)
 #define F20 (g_f20 ? g_f20 : LV_FONT_DEFAULT)
 #define F28 (g_f28 ? g_f28 : LV_FONT_DEFAULT)
+
 /* LVGL 9.3 动画宏兼容层 */
 #ifndef LV_SCREEN_LOAD_ANIM_FADE_IN
 #define LV_SCREEN_LOAD_ANIM_FADE_IN LV_SCR_LOAD_ANIM_FADE_IN
@@ -104,7 +107,7 @@ extern lv_font_t *g_f16, *g_f20, *g_f28;
 #define SD_D3  14
 
 #define FONT_PATH "/fonts/osfont.ttf"
-#define FW_VERSION "v0.3.1"
+#define FW_VERSION "v0.3.2"
 
 #define C_BG     0x10141A
 #define C_CARD   0x1D2430
@@ -190,7 +193,6 @@ uint8_t keys_pop() {
   if (qt == qh) return 0;
   return (uint8_t)evq[qt++ & 7];
 }
-
 
 // ============================================================
 // 显示
@@ -279,20 +281,15 @@ void touch_init() {
 }
 
 // ============================================================
-// 字体 (SD卡TTF -> PSRAM -> 3档字号)
+// 字体 (SD卡TTF流式加载, 不占RAM; 需 lv_conf.h 开 FILE_SUPPORT)
 // ============================================================
 lv_font_t *g_f16 = NULL, *g_f20 = NULL, *g_f28 = NULL;
 bool g_font_ok = false;
-
-void sd_lock();
-void sd_unlock();
-
-// LVGL 文件系统驱动: 让 LVGL 直接从 SD 卡流式读字体
 static lv_fs_drv_t s_sd_drv;
 
 static void *sd_fs_open(lv_fs_drv_t *, const char *path, lv_fs_mode_t) {
-  sd_lock();
   File *f = new File();
+  sd_lock();
   *f = SD_MMC.open(path, FILE_READ);
   sd_unlock();
   if (!*f) { delete f; return NULL; }
@@ -300,7 +297,9 @@ static void *sd_fs_open(lv_fs_drv_t *, const char *path, lv_fs_mode_t) {
 }
 static lv_fs_res_t sd_fs_close(lv_fs_drv_t *, void *file_p) {
   File *f = (File *)file_p;
+  sd_lock();
   f->close();
+  sd_unlock();
   delete f;
   return LV_FS_RES_OK;
 }
@@ -345,7 +344,6 @@ void font_mgr_init() {
   g_font_ok = (g_f16 && g_f20 && g_f28);
   Serial.println(g_font_ok ? "font OK" : "tiny_ttf FAILED");
 }
-
 
 // ============================================================
 // UI 公共 (Toast / 音量提示 / 确认框)
@@ -597,7 +595,281 @@ static void parse_flac(File &f, TrackDetail &out) {
       if (b) {
         f.read(b, len);
         uint32_t p = 0;
-        auto () { s_mode = s_mode ? 0 : 1; }
+        auto rd32 = [&](uint32_t &v) { if (p + 4 > len) return false; v = b[p] | (b[p+1]<<8) | (b[p+2]<<16) | (b[p+3]<<24); p += 4; return true; };
+        uint32_t vlen; rd32(vlen); p += vlen;
+        uint32_t cnt;  rd32(cnt);
+        for (uint32_t k = 0; k < cnt && p < len; k++) {
+          uint32_t cl; rd32(cl);
+          if (p + cl > len) break;
+          char key[16] = {0}; size_t ki = 0;
+          uint32_t q = p;
+          while (q < p + cl && ki < 15 && b[q] != '=') key[ki++] = toupper(b[q++]);
+          if (q < p + cl && b[q] == '=') {
+            q++;
+            size_t vn = p + cl - q;
+            char dst[96];
+            size_t m = vn < sizeof(dst) - 1 ? vn : sizeof(dst) - 1;
+            memcpy(dst, b + q, m); dst[m] = 0;
+            if      (!strcmp(key, "TITLE"))  strncpy(out.title,  dst, sizeof(out.title) - 1);
+            else if (!strcmp(key, "ARTIST")) strncpy(out.artist, dst, sizeof(out.artist) - 1);
+            else if (!strcmp(key, "ALBUM"))  strncpy(out.album,  dst, sizeof(out.album) - 1);
+          }
+          p += cl;
+        }
+        free(b);
+      } else f.seek(f.position() + len);
+    } else if (type == 6 && len < 1048576 && !out.jpg) {
+      uint8_t *b = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_8BIT);
+      if (b) {
+        f.read(b, len);
+        uint32_t p = 4;
+        auto rd32 = [&](uint32_t &v) { if (p + 4 > len) return false; v = (b[p]<<24)|(b[p+1]<<16)|(b[p+2]<<8)|b[p+3]; p += 4; return true; };
+        uint32_t mlen; rd32(mlen);
+        bool isjpg = (mlen < 64 && p + mlen < len && str_icontains((const char *)b + p, "jpeg"));
+        p += mlen;
+        uint32_t dlen; rd32(dlen); p += dlen;
+        p += 16;
+        uint32_t dlen2;
+        if (isjpg && rd32(dlen2) && dlen2 <= len - p) {
+          out.jpg = (uint8_t *)heap_caps_malloc(dlen2, MALLOC_CAP_SPIRAM);
+          if (out.jpg) { memcpy(out.jpg, b + p, dlen2); out.jpg_len = dlen2; }
+        }
+        free(b);
+      } else f.seek(f.position() + len);
+    } else {
+      f.seek(f.position() + len);
+    }
+    if (last) break;
+  }
+}
+
+bool meta_extract(const char *path, TrackDetail &out) {
+  memset(&out, 0, sizeof(out));
+  File f = SD_MMC.open(path, FILE_READ);
+  if (!f) return false;
+  uint8_t magic[4] = {0};
+  f.read(magic, 4);
+  f.seek(0);
+  if (!memcmp(magic, "ID3", 3)) parse_id3(f, out);
+  else if (!memcmp(magic, "fLaC", 4)) parse_flac(f, out);
+  f.close();
+  if (!out.title[0]) {
+    const char *s = strrchr(path, '/');
+    s = s ? s + 1 : path;
+    size_t n = strlen(s);
+    if (n > 90) n = 90;
+    strncpy(out.title, s, n); out.title[n] = 0;
+    char *dot = strrchr(out.title, '.');
+    if (dot && dot != out.title) {
+      *dot = 0;
+      for (char *c = out.title; *c; c++) if (*c == '_') *c = ' ';
+    }
+  }
+  return true;
+}
+
+// ============================================================
+// LRC 歌词
+// ============================================================
+struct LrcLine { uint32_t ms; char text[120]; };
+static std::vector<LrcLine> s_lines;
+
+static bool parse_tag(const char *s, uint32_t &ms, const char *&next) {
+  if (*s != '[') return false;
+  int mm = 0, ss = 0, xx = 0;
+  char tail;
+  if (sscanf(s + 1, "%d:%d.%d%c", &mm, &ss, &xx, &tail) >= 3) {}
+  else if (sscanf(s + 1, "%d:%d%c", &mm, &ss, &tail) >= 2) { xx = 0; }
+  else return false;
+  ms = (uint32_t)mm * 60000 + ss * 1000 + xx * 10;
+  const char *c = strchr(s + 1, ']');
+  next = c ? c + 1 : NULL;
+  return true;
+}
+
+bool lrc_load_for(const char *musicPath) {
+  s_lines.clear();
+  char lrcPath[280];
+  strncpy(lrcPath, musicPath, sizeof(lrcPath) - 5);
+  lrcPath[sizeof(lrcPath) - 5] = 0;
+  char *dot = strrchr(lrcPath, '.');
+  if (dot) strcpy(dot, ".lrc"); else strcat(lrcPath, ".lrc");
+  File f = SD_MMC.open(lrcPath, FILE_READ);
+  if (!f) return false;
+  size_t sz = f.size();
+  if (sz > 262144) { f.close(); return false; }
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(sz + 1, MALLOC_CAP_SPIRAM);
+  if (!buf) { f.close(); return false; }
+  f.read(buf, sz); buf[sz] = 0;
+  f.close();
+  char *save = NULL;
+  for (char *line = strtok_r((char *)buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+    const char *p = line;
+    uint32_t ms = 0;
+    const char *txt = NULL;
+    bool any = false;
+    while (parse_tag(p, ms, txt)) { any = true; p = txt; }
+    if (!any || !p || !*p) continue;
+    LrcLine L;
+    L.ms = ms;
+    strncpy(L.text, p, sizeof(L.text) - 1);
+    L.text[sizeof(L.text) - 1] = 0;
+    s_lines.push_back(L);
+  }
+  free(buf);
+  std::sort(s_lines.begin(), s_lines.end(), [](const LrcLine &a, const LrcLine &b) { return a.ms < b.ms; });
+  return s_lines.size() > 0;
+}
+int lrc_count() { return (int)s_lines.size(); }
+const LrcLine *lrc_at(int i) { return (i >= 0 && i < (int)s_lines.size()) ? &s_lines[i] : NULL; }
+int lrc_index_for(uint32_t ms) {
+  int lo = 0, hi = (int)s_lines.size() - 1, ans = -1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    if (s_lines[mid].ms <= ms) { ans = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return ans;
+}
+
+// ============================================================
+// JPG 解码 -> LVGL 图片
+// ============================================================
+static uint16_t *s_pix = NULL;
+static int s_ox, s_oy;
+static int draw_cb(JPEGDRAW *p) {
+  int y = p->y + s_oy;
+  if (y < 0 || y >= 240) return 1;
+  for (int r = 0; r < p->iHeight; r++) {
+    int yy = y + r;
+    if (yy >= 240) break;
+    int x = p->x + s_ox;
+    int w = p->iWidth;
+    if (x < 0) { w += x; x = 0; }
+    if (x + w > 240) w = 240 - x;
+    if (w <= 0) continue;
+    memcpy(s_pix + yy * 240 + x, p->pPixels + (r * p->iWidth) + (x - (p->x + s_ox)), w * 2);
+  }
+  return 1;
+}
+
+lv_image_dsc_t *jpg_to_lv_image(const uint8_t *jpg, size_t len) {
+  if (!jpg || !len) return NULL;
+  if (!s_pix) s_pix = (uint16_t *)heap_caps_malloc(240 * 240 * 2, MALLOC_CAP_SPIRAM);
+  if (!s_pix) return NULL;
+  memset(s_pix, 0, 240 * 240 * 2);
+  JPEGDEC jd;
+  if (!jd.openRAM((uint8_t *)jpg, (int)len, draw_cb)) return NULL;
+  int w = jd.getWidth(), h = jd.getHeight();
+  int opt = 0;
+  int m = w > h ? w : h;
+  if (m > 480) opt = JPEG_SCALE_EIGHTH;
+  else if (m > 240) opt = JPEG_SCALE_HALF;
+  int sw = opt == JPEG_SCALE_EIGHTH ? (w + 7) >> 3 : (opt == JPEG_SCALE_HALF ? (w + 1) >> 1 : w);
+  int sh = opt == JPEG_SCALE_EIGHTH ? (h + 7) >> 3 : (opt == JPEG_SCALE_HALF ? (h + 1) >> 1 : h);
+  s_ox = (240 - sw) / 2; if (s_ox < 0) s_ox = 0;
+  s_oy = (240 - sh) / 2; if (s_oy < 0) s_oy = 0;
+  bool ok = jd.decode(0, 0, opt);
+  jd.close();
+  if (!ok) return NULL;
+  static lv_image_dsc_t dsc;
+  memset(&dsc, 0, sizeof(dsc));
+  dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+  dsc.header.w = 240;
+  dsc.header.h = 240;
+  dsc.header.stride = 480;
+  dsc.data_size = 240 * 240 * 2;
+  dsc.data = (const uint8_t *)s_pix;
+  return &dsc;
+}
+
+// ============================================================
+// 音频引擎 (Core 1) + ES8311
+// ============================================================
+static Audio s_audio;
+static SemaphoreHandle_t s_sdMux = NULL;
+static TaskHandle_t s_taskH = NULL;
+typedef bool (*TrackProvider)(int idx, char *out, size_t maxLen);
+static TrackProvider s_prov = NULL;
+static volatile int s_plsize = 0;
+static volatile int s_idx = -1;
+static volatile uint8_t s_mode = 0;   // 0=列表循环 1=单曲
+enum Cmd : uint8_t { C_NONE, C_PLAY, C_TOGGLE, C_NEXT, C_PREV, C_STOP };
+static volatile Cmd s_cmd = C_NONE;
+static volatile int s_cmd_arg = 0;
+static volatile uint8_t s_status = 0; // 0=IDLE 1=PLAYING 2=PAUSED
+static volatile int s_cur_ms = 0, s_len_ms = 0;
+static volatile uint8_t s_vol = 60;
+static char s_title[96] = {0}, s_artist[96] = {0};
+static volatile uint32_t s_meta_ver = 0;
+static uint8_t *s_cover = NULL;
+static volatile size_t s_cover_len = 0;
+static volatile uint32_t s_cover_gen = 0;
+
+void sd_lock()   { if (s_sdMux) xSemaphoreTake(s_sdMux, portMAX_DELAY); }
+void sd_unlock() { if (s_sdMux) xSemaphoreGive(s_sdMux); }
+void audio_set_provider(TrackProvider p, int size) { s_prov = p; s_plsize = size; }
+void audio_set_playlist_size(int n) { s_plsize = n; }
+int  audio_playlist_size() { return s_plsize; }
+uint8_t audio_status_raw() { return s_status; }
+const char *audio_title()  { return s_title; }
+const char *audio_artist() { return s_artist; }
+int  audio_cur_ms()  { return s_cur_ms; }
+int  audio_len_ms()  { return s_len_ms; }
+int  audio_index()   { return s_idx; }
+bool audio_has_track() { return s_idx >= 0; }
+int  audio_volume()  { return s_vol; }
+uint8_t audio_mode_raw() { return s_mode; }
+const uint8_t *audio_cover(size_t &len, uint32_t &gen) { len = s_cover_len; gen = s_cover_gen; return s_cover; }
+uint32_t audio_meta_ver() { return s_meta_ver; }
+
+static bool es8311_write(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(0x18);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+static bool es8311_codec_init() {
+  Wire.beginTransmission(0x18);
+  Wire.write(0x00);
+  if (Wire.endTransmission() != 0) return false;
+  Wire.requestFrom((int)0x18, 1);
+  if (!Wire.available()) return false;
+  uint8_t id = Wire.read();
+  if (id == 0x00 || id == 0xFF) return false;
+  Serial.printf("ES8311 chipID=0x%02X\n", id);
+  es8311_write(0x00, 0x1F); delay(20);
+  es8311_write(0x00, 0x80);
+  es8311_write(0x01, 0x3F);
+  es8311_write(0x02, 0x00);
+  es8311_write(0x03, 0x80);
+  es8311_write(0x04, 0x80);
+  es8311_write(0x05, 0x01);
+  es8311_write(0x06, 0x03);
+  es8311_write(0x07, 0x00);
+  es8311_write(0x08, 0xFF);
+  es8311_write(0x09, 0x0C);
+  es8311_write(0x0A, 0x0C);
+  es8311_write(0x0D, 0x01);
+  es8311_write(0x0E, 0x02);
+  es8311_write(0x12, 0x00);
+  es8311_write(0x13, 0x10);
+  es8311_write(0x1C, 0x6A);
+  es8311_write(0x32, 0xBF);
+  return true;
+}
+static void es8311_set_volume(int pct) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  es8311_write(0x31, pct == 0 ? 0x60 : 0x00);
+  es8311_write(0x32, pct == 0 ? 0 : (uint8_t)(pct * 256 / 100 - 1));
+}
+
+void audio_apply_volume() {
+  s_vol = store_get_u8("volume", 60);
+  es8311_set_volume(s_vol);
+}
+void audio_cycle_mode() { s_mode = s_mode ? 0 : 1; }
 
 static void pa_on(bool on) { pinMode(PA_CTRL, OUTPUT); digitalWrite(PA_CTRL, on ? HIGH : LOW); }
 
@@ -636,8 +908,8 @@ static void audio_task(void *) {
         else do_play(s_idx - 1);
       }
       else if (c == C_TOGGLE) {
-        if (s_status == 1)      { s_audio.pause(true);  s_status = 2; }
-        else if (s_status == 2) { s_audio.pause(false); s_status = 1; }
+        if (s_status == 1)      { s_audio.pauseResume(); s_status = 2; }
+        else if (s_status == 2) { s_audio.pauseResume(); s_status = 1; }
       }
       else if (c == C_STOP)     { s_audio.stopSong(); s_status = 0; s_idx = -1; pa_on(false); s_meta_ver++; }
     }
@@ -1231,6 +1503,7 @@ static void build_about(lv_obj_t *scr) {
   lv_obj_set_style_text_font(s_about_lbl, F16, 0);
   lv_obj_set_style_text_color(s_about_lbl, lv_color_hex(C_DIM), 0);
   lv_obj_align(s_about_lbl, LV_ALIGN_BOTTOM_MID, 0, -12);
+  lv_timer_create(about_tick, 1000, NULL);
 }
 
 static void build_page(int id, lv_obj_t *scr) {
@@ -1289,7 +1562,7 @@ static void fade_bl(int from, int to) {
   backlight_set(to);
 }
 
-// 方案A: 熄屏, 音乐继续, 音量键有效, 不唤醒屏幕
+// 短按电源键: 熄屏, 音乐继续, 音量键有效
 static void enter_screen_off() {
   s_st = 1;
   g_ui_ready = false;
@@ -1297,7 +1570,7 @@ static void enter_screen_off() {
   fade_bl(backlight_get(), 0);
   Serial.println("== 熄屏 (音乐继续) ==");
 }
-// 超级省电: 停音乐, 关射频, 降频
+// 长按电源键: 停音乐, 关射频, 降频
 static void enter_super_save() {
   s_st = 2;
   g_ui_ready = false;
@@ -1346,17 +1619,17 @@ static void handle_key(KeyEvent ev) {
     if (vol < 0) vol = 0;
     if (vol > 100) vol = 100;
     store_set_u8("volume", vol);
-    audio_apply_volume();          // 熄屏/省电下也真实生效, 不唤醒屏幕
+    audio_apply_volume();
     if (s_st == 0) toast_volume(vol);
     return;
   }
   if (ev == KEY_EV_PWR_SHORT) {
-    if (s_st == 0) enter_screen_off();   // 短按: 仅熄屏
+    if (s_st == 0) enter_screen_off();
     else wake();
     return;
   }
   if (ev == KEY_EV_PWR_LONG) {
-    if (s_st == 0) enter_super_save();   // 长按: 超级省电
+    if (s_st == 0) enter_super_save();
     else {
       wake();
       confirm_dialog("深度睡眠", "将停止所有功能, 进入最低功耗。\n唤醒: 按BOOT键(等于重启)。\n确认进入?", power_enter_deep_sleep);
@@ -1372,8 +1645,8 @@ void power_state_init() {
 }
 void power_state_loop() {
   keys_poll();
-  KeyEvent ev;
-  int k; while ((k = keys_pop()) != 0) handle_key((KeyEvent)k);
+  int k;
+  while ((k = keys_pop()) != 0) handle_key((KeyEvent)k);
   if (g_ui_ready) lv_timer_handler();
 }
 
