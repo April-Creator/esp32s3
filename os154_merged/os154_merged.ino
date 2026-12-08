@@ -267,25 +267,69 @@ void touch_init() {
 // ============================================================
 lv_font_t *g_f16 = NULL, *g_f20 = NULL, *g_f28 = NULL;
 bool g_font_ok = false;
-static uint8_t *s_font_buf = NULL;
+
+void sd_lock();
+void sd_unlock();
+
+// LVGL 文件系统驱动: 让 LVGL 直接从 SD 卡流式读字体
+static lv_fs_drv_t s_sd_drv;
+
+static void *sd_fs_open(lv_fs_drv_t *, const char *path, lv_fs_mode_t) {
+  sd_lock();
+  File *f = new File();
+  *f = SD_MMC.open(path, FILE_READ);
+  sd_unlock();
+  if (!*f) { delete f; return NULL; }
+  return f;
+}
+static lv_fs_res_t sd_fs_close(lv_fs_drv_t *, void *file_p) {
+  File *f = (File *)file_p;
+  f->close();
+  delete f;
+  return LV_FS_RES_OK;
+}
+static lv_fs_res_t sd_fs_read(lv_fs_drv_t *, void *file_p, void *buf, uint32_t btr, uint32_t *br) {
+  sd_lock();
+  *br = ((File *)file_p)->read((uint8_t *)buf, btr);
+  sd_unlock();
+  return LV_FS_RES_OK;
+}
+static lv_fs_res_t sd_fs_seek(lv_fs_drv_t *, void *file_p, uint32_t pos, lv_fs_whence_t whence) {
+  sd_lock();
+  File *f = (File *)file_p;
+  if (whence == LV_FS_SEEK_SET) f->seek(pos, SeekSet);
+  else if (whence == LV_FS_SEEK_CUR) f->seek(pos, SeekCur);
+  else f->seek(pos, SeekEnd);
+  sd_unlock();
+  return LV_FS_RES_OK;
+}
+static lv_fs_res_t sd_fs_tell(lv_fs_drv_t *, void *file_p, uint32_t *pos_p) {
+  sd_lock();
+  *pos_p = ((File *)file_p)->position();
+  sd_unlock();
+  return LV_FS_RES_OK;
+}
 
 void font_mgr_init() {
   SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3);
   if (!SD_MMC.begin()) { Serial.println("SD mount FAILED"); return; }
-  File f = SD_MMC.open(FONT_PATH);
-  if (!f) { Serial.println("font missing " FONT_PATH); return; }
-  size_t sz = f.size();
-  Serial.printf("loading font %u KB\n", (unsigned)(sz / 1024));
-  s_font_buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
-  if (!s_font_buf) { f.close(); return; }
-  f.read(s_font_buf, sz);
-  f.close();
-  g_f16 = lv_tiny_ttf_create_data(s_font_buf, sz, 16);
-  g_f20 = lv_tiny_ttf_create_data(s_font_buf, sz, 20);
-  g_f28 = lv_tiny_ttf_create_data(s_font_buf, sz, 28);
+
+  lv_fs_drv_init(&s_sd_drv);
+  s_sd_drv.letter = 'S';
+  s_sd_drv.open_cb = sd_fs_open;
+  s_sd_drv.close_cb = sd_fs_close;
+  s_sd_drv.read_cb = sd_fs_read;
+  s_sd_drv.seek_cb = sd_fs_seek;
+  s_sd_drv.tell_cb = sd_fs_tell;
+  lv_fs_drv_register(&s_sd_drv);
+
+  g_f16 = lv_tiny_ttf_create_file("S:" FONT_PATH, 16);
+  g_f20 = lv_tiny_ttf_create_file("S:" FONT_PATH, 20);
+  g_f28 = lv_tiny_ttf_create_file("S:" FONT_PATH, 28);
   g_font_ok = (g_f16 && g_f20 && g_f28);
   Serial.println(g_font_ok ? "font OK" : "tiny_ttf FAILED");
 }
+
 
 // ============================================================
 // UI 公共 (Toast / 音量提示 / 确认框)
