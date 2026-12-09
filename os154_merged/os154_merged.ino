@@ -364,6 +364,7 @@ void touch_init() {
 lv_font_t *g_f16 = NULL, *g_f20 = NULL, *g_f28 = NULL;
 bool g_font_ok = false;
 static lv_fs_drv_t s_sd_drv;
+static uint8_t *s_font_ram = NULL;   // 字体常驻PSRAM
 
 static void *sd_fs_open(lv_fs_drv_t *, const char *path, lv_fs_mode_t) {
   File *f = new File();
@@ -407,6 +408,19 @@ void font_mgr_init() {
   SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3);
   if (!SD_MMC.begin()) { Serial.println("SD mount FAILED"); return; }
 
+  // 一次性把字体读进PSRAM: 之后所有字形渲染走内存, 不再碰SD
+  File ff = SD_MMC.open(FONT_PATH, FILE_READ);
+  if (!ff) { Serial.println("font file missing"); return; }
+  size_t fsz = ff.size();
+  Serial.printf("font file %u bytes\n", (unsigned)fsz);
+  bool ram_ok = false;
+  if (fsz > 1024 && fsz <= 6 * 1024 * 1024) {          // 上限6MB, 防止挤爆PSRAM
+    s_font_ram = (uint8_t *)heap_caps_malloc(fsz, MALLOC_CAP_SPIRAM);
+    if (s_font_ram) ram_ok = (ff.read(s_font_ram, fsz) == fsz);
+  }
+  ff.close();
+  Serial.println(ram_ok ? "font loaded to PSRAM" : "font RAM load FAILED -> file mode");
+
   lv_fs_drv_init(&s_sd_drv);
   s_sd_drv.letter = 'S';
   s_sd_drv.open_cb = sd_fs_open;
@@ -416,9 +430,15 @@ void font_mgr_init() {
   s_sd_drv.tell_cb = sd_fs_tell;
   lv_fs_drv_register(&s_sd_drv);
 
-  g_f16 = lv_tiny_ttf_create_file("S:" FONT_PATH, 16);
-  g_f20 = lv_tiny_ttf_create_file("S:" FONT_PATH, 20);
-  g_f28 = lv_tiny_ttf_create_file("S:" FONT_PATH, 28);
+  if (ram_ok) {   // 内存模式: 快
+    g_f16 = lv_tiny_ttf_create_data(s_font_ram, fsz, 16);
+    g_f20 = lv_tiny_ttf_create_data(s_font_ram, fsz, 20);
+    g_f28 = lv_tiny_ttf_create_data(s_font_ram, fsz, 28);
+  } else {        // 兜底: 退回原来的文件流模式(慢但能用)
+    g_f16 = lv_tiny_ttf_create_file("S:" FONT_PATH, 16);
+    g_f20 = lv_tiny_ttf_create_file("S:" FONT_PATH, 20);
+    g_f28 = lv_tiny_ttf_create_file("S:" FONT_PATH, 28);
+  }
   if (g_f16) g_f16->fallback = &lv_font_montserrat_14;
   if (g_f20) g_f20->fallback = &lv_font_montserrat_14;
   if (g_f28) g_f28->fallback = &lv_font_montserrat_14;
@@ -1725,6 +1745,7 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== OS " FW_VERSION " boot ===");
+  Serial.printf("PSRAM free: %u KB\n", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   store_init();
   power_hal_init();
   keys_init();
