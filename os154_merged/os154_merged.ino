@@ -981,6 +981,16 @@ static void do_play(int idx) {
   strncpy(s_artist, d.artist, sizeof(s_artist) - 1); s_artist[sizeof(s_artist) - 1] = 0;
   if (d.jpg) { s_cover = d.jpg; s_cover_len = d.jpg_len; }
   lrc_load_for(path);
+  File tf = SD_MMC.open(path);
+  Serial.printf("open: size=%u isDir=%d\n", (unsigned)tf.size(), (int)tf.isDirectory());
+  tf.seek(0);
+  uint8_t hdr[4];
+  int hn = tf.read(hdr, 4);
+  Serial.printf("head: %02X %02X %02X %02X  (%c%c%c)\n",
+              hdr[0], hdr[1], hdr[2], hdr[3],
+              isprint(hdr[0])?hdr[0]:'.', isprint(hdr[1])?hdr[1]:'.', isprint(hdr[2])?hdr[2]:'.');
+  tf.close();
+
   bool ok = s_audio.connecttoFS(SD_MMC, path);
   sd_unlock();
   if (ok) { s_idx = idx; s_status = 1; pa_on(true); }
