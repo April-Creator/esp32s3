@@ -414,11 +414,14 @@ void font_mgr_init() {
   size_t fsz = ff.size();
   Serial.printf("font file %u bytes\n", (unsigned)fsz);
   bool ram_ok = false;
-  if (fsz > 1024 && fsz <= 6 * 1024 * 1024) {          // 上限6MB, 防止挤爆PSRAM
+  if (fsz > 1024 && fsz <= 8 * 1024 * 1024) {          // 上限6MB, 防止挤爆PSRAM
     s_font_ram = (uint8_t *)heap_caps_malloc(fsz, MALLOC_CAP_SPIRAM);
     if (s_font_ram) ram_ok = (ff.read(s_font_ram, fsz) == fsz);
   }
   ff.close();
+  Serial.printf("PSRAM free after malloc: %u KB\n",
+              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+
   Serial.println(ram_ok ? "font loaded to PSRAM" : "font RAM load FAILED -> file mode");
 
   lv_fs_drv_init(&s_sd_drv);
