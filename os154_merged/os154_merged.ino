@@ -996,7 +996,7 @@ static void do_play(int idx) {
   if (ok) { s_idx = idx; s_status = 1; pa_on(true); }
   else    { s_status = 0; pa_on(false); }
   s_meta_ver++;
-  Serial.printf("play %d %s ok=%d\n", idx, path, ok);
+  Serial.printf("play %d %s ok=%d running=%d\n", idx, path, ok, (int)s_audio.isRunning());
 }
 
 static void audio_task(void *) {
